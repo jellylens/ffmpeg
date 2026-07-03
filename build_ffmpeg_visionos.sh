@@ -3,11 +3,20 @@
 # FFmpeg Build Script for visionOS — JellyLens
 # ============================================================================
 #
-# Produces 6 dynamic XCFrameworks: libavcodec, libavformat, libavutil,
-# libswresample, libswscale, libavfilter.
+# Produces 5 dynamic XCFrameworks: libavcodec, libavformat, libavutil,
+# libswresample, libswscale.
+# (libavfilter dropped 2026-07 per FFmpeg package review §5/MTX-010 — zero
+#  avfilter_* call sites; cropdetect→MetalCropAnalyzer, overlay→ASBDL,
+#  volume/atempo→AVFoundation. dav1d is linked STATICALLY into libavcodec, so
+#  no separate libdav1d.xcframework is produced or shipped.)
+#
+# PACKAGING: build_target() emits dylib-form slices; create_xcframeworks() then
+# chains scripts/wrap-ffmpeg-dylibs-as-frameworks.sh to convert them IN PLACE to
+# .framework form (App Store forbids loose .dylib — ITMS-90426). The committed
+# artifact set is framework-form; validate-appstore-bundle.sh gates on it.
 #
 # ARCHITECTURE:
-#   FFmpeg is used for DEMUXING + software audio/video decode + filters.
+#   FFmpeg is used for DEMUXING + software audio/video decode.
 #   Video decode uses Apple VideoToolbox directly (not FFmpeg's VT wrapper).
 #   AV1 software decode uses libdav1d (2-3x faster than FFmpeg built-in on M2).
 #   Network I/O uses BOTH FFmpeg native HTTPS and custom AVIO (FFmpegCachingProtocol):
@@ -26,7 +35,18 @@
 #   - Meson + Ninja required: brew install meson ninja
 #   - License: BSD 2-clause (compatible with LGPL)
 #
-# Default version: n8.1.1 (override with FFMPEG_TAG env).
+# Default version: n8.1.2 (override with FFMPEG_TAG env).
+#   n8.1.2 (2026-06-17) fixes CVE-2026-8461 + CVE-2026-30999 and adds H.264/HEVC
+#   global pixel-safety limits + malformed-AAC rejection — codecs we feed untrusted
+#   server bytes. Same 8.1 branch → ABI-compatible drop-in, identical configure line.
+# UPDATE CADENCE (FFmpeg review ALT-08): rebuild on every 8.1.x point release; watch
+#   https://ffmpeg.org/download.html (or the Debian tracker filtered to
+#   matroska/mov/mpegts/hls + h264/hevc/vp9/aac/ac3/eac3/dca/truehd). Do NOT track
+#   master — Rules 23/24 are device-calibrated against release semantics. Republish
+#   the matching LGPL source release on every rebuild (THIRD_PARTY_LICENSES/FFMPEG_SOURCE.md).
+# SDK NOTE: the shipped slices are built against whatever XROS SDK `xcrun` resolves
+#   (e.g. 26.5) while the deployment target / MinimumOSVersion stays 26.2 — the SDK
+#   floats above the min target, which is expected and App-Store-accepted.
 # ============================================================================
 
 set -euo pipefail
@@ -34,7 +54,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FFMPEG_SRC="${ROOT_DIR}/build/ffmpeg-src"
 BUILD_DIR="${ROOT_DIR}/build/ffmpeg-build"
-FFMPEG_TAG="${FFMPEG_TAG:-n8.1.1}"
+FFMPEG_TAG="${FFMPEG_TAG:-n8.1.2}"
 VISIONOS_DEPLOYMENT_TARGET="26.2"
 
 # dav1d: same major as Homebrew for predictable behavior (override with DAV1D_TAG)
@@ -56,8 +76,11 @@ COMMON_FLAGS=(
   --enable-asm            # Assembly optimizations
   --enable-hardcoded-tables
   --disable-debug
-  # Note: Additional ARM64 flags (-O3 -march=armv8-a+simd -mcpu=apple-m2 -ffast-math)
-  # are set in --extra-cflags in build_target() below
+  # Note: Additional ARM64 flags (-O3 -march=armv8-a+simd -mcpu=apple-m2)
+  # are set in --extra-cflags in build_target() below. -ffast-math was REMOVED
+  # 2026-07 (FFmpeg review RES-02): upstream FATE-tests + distributes without it;
+  # it breaks compensated float summation in AAC/Vorbis/Opus decoders for zero gain
+  # (the hot loops are NEON asm). No reference project uses it.
 
   # === BUILD TYPE: Dynamic libraries for XCFramework embedding ===
   --enable-shared
@@ -86,7 +109,12 @@ COMMON_FLAGS=(
   --enable-protocol=https      # HTTPS streaming (Jellyfin primary)
   --enable-protocol=tcp        # TCP transport (required by HTTP/HTTPS)
   --enable-protocol=tls        # TLS transport (required by HTTPS, selects SecureTransport)
+  --enable-protocol=crypto     # AES-128 encrypted HLS segment decryption (MTX-004)
+  --enable-protocol=data       # data: URIs — inline AES-128 key blobs in HLS manifests (MTX-004)
   # FFmpeg 8.1+: old HLS protocol (hls+http) removed; use hls demuxer + http/https.
+  # crypto+data added 2026-07 (FFmpeg review 0.3a): the runtime protocol_whitelist in
+  # FFmpegDemuxer names them for AES-128 HLS key fetch; they were previously absent →
+  # encrypted HLS was silently dead on the FFmpeg fallback path.
 
   # =========================================================================
   # DEMUXERS (CONTAINER FORMATS)
@@ -102,8 +130,7 @@ COMMON_FLAGS=(
   --enable-demuxer=asf         # ASF/WMV/WMA (Windows Media)
   --enable-demuxer=mxf         # MXF (professional broadcast)
   --enable-demuxer=hls         # HLS playlist demuxer
-  --enable-demuxer=concat      # File concatenation
-  --enable-demuxer=data        # Data protocol helper
+  # concat/data demuxers dropped 2026-07 (FFmpeg review MTX-011) — no consumer.
   # Raw stream demuxers
   --enable-demuxer=h264        # Raw H.264 annex-B streams
   --enable-demuxer=hevc        # Raw HEVC streams
@@ -112,13 +139,11 @@ COMMON_FLAGS=(
                                # (0xe0). Without mpegvideo_probe registered, mp3_probe wrongly wins
                                # on MPEG-2 bitstreams containing 0xff 0xf3 sync bytes. With this
                                # demuxer, mpegvideo_probe correctly identifies the video stream.
-  --enable-demuxer=flac        # Standalone FLAC files
-  --enable-demuxer=aac         # Raw AAC streams
-  --enable-demuxer=mp3         # MP3 files
-  --enable-demuxer=wav         # WAV audio files
-  # Subtitle files (standalone, not embedded)
-  --enable-demuxer=srt         # SRT subtitle files
-  --enable-demuxer=ass         # ASS/SSA subtitle files
+  --enable-demuxer=aac         # Raw AAC streams (ADTS renditions inside FFmpeg-HLS fallback)
+  # flac/mp3/wav demuxers dropped 2026-07 (FFmpeg review MTX-011): audio-only
+  # containers route Path A (AVPlayer); the app never opens them via avformat.
+  # srt/ass subtitle-file demuxers dropped (MTX-011): external subs are fetched via
+  # URLSession + parsed in Swift; verified zero subtitle-file avformat_open_input sites.
 
   # =========================================================================
   # MUXERS (output containers — needed by the v10 DV offline-cache path)
@@ -148,16 +173,19 @@ COMMON_FLAGS=(
                                # M1/M2 have NO VideoToolbox AV1 decoder (not hardware, not software).
                                # AV1 routes to Path B (FFmpegPipeline) via libdav1d on M1/M2.
                                # M3+ hardware AV1 can be added when it's supported in FFmpeg stable.
-  --enable-decoder=av1         # AV1 built-in fallback if libdav1d unavailable at runtime
-                               # FFmpegVideoDecoder prefers libdav1d by name; this is a compile-time backup.
+  # av1 (native) decoder dropped 2026-07 (FFmpeg review RES-10/ALT-03): it is a
+  # hwaccel-HOST decoder and we compile no AV1 hwaccel, so it cannot software-decode;
+  # FFmpegVideoDecoder selects libdav1d by name. libdav1d + the av1 parser + av1
+  # frame_merge/superframe BSFs remain the AV1 path (Rule 15 unchanged).
   # Professional formats
   --enable-decoder=prores
   --enable-decoder=prores_aw
   --enable-decoder=prores_ks
-  --enable-decoder=dnxhd
+  # dnxhd dropped (MTX-011): unadvertised, no capability set, no consumer.
   # Legacy formats
-  --enable-decoder=vc1
-  --enable-decoder=wmv3
+  # vc1/wmv3 decoders dropped (FFmpeg review 0.7a / MTX-009): policy-dead — Task-D
+  # hard-blocks vc1 (wmv3 normalizes → vc1) BEFORE any pipeline (Rule 31). The vc1
+  # PARSER stays (parsers section below) for the MPEG-TS clear-error identification probe.
   --enable-decoder=mpeg2video
   --enable-decoder=mpeg4
   --enable-decoder=msmpeg4v2
@@ -165,18 +193,15 @@ COMMON_FLAGS=(
   --enable-decoder=svq3
   --enable-decoder=h263
   --enable-decoder=flv
-  --enable-decoder=rv10
-  --enable-decoder=rv20
-  --enable-decoder=rv30
-  --enable-decoder=rv40
+  # rv10/rv20/rv30/rv40 dropped (0.5a / MTX-003): RealMedia is transcode-only via
+  # Jellyfin now (rm/rmvb removed from ffmpegContainers + the RM DirectPlayProfile);
+  # no rm demuxer was ever compiled, so these decoders were unreachable.
   --enable-decoder=theora      # Theora (OGV) — completes the Experimental-Formats story (Rule 31);
                                # ogg demuxer already enabled (line above), software decode only.
-  --enable-decoder=vvc         # VVC/H.266 — future-proofing fold-in pre-authorized by
-  --enable-parser=vvc          # memory/topics/ffmpeg-build-assessment.md ("if we ever DO rebuild").
+  # vvc/H.266 (+parser) dropped (MTX-011/EFF-003): zero AV_CODEC_ID_VVC references in Swift.
   # Image decoders (cover art in MKV, thumbnails)
   --enable-decoder=mjpeg
-  --enable-decoder=png
-  --enable-decoder=webp
+  # png/webp dropped (MTX-011): no AV_CODEC_ID_PNG/WEBP consumer; MKV attachments are TTF/OTF only.
 
   # =========================================================================
   # AUDIO DECODERS
@@ -199,6 +224,9 @@ COMMON_FLAGS=(
   --enable-decoder=vorbis
   --enable-decoder=mp3
   --enable-decoder=mp2
+  --enable-decoder=speex        # Speex (MKV/OGG rips) — advertised in the audio table;
+                                # added 2026-07 (FFmpeg review 0.2a / MTX-002). cook/atrac stay
+                                # UNbuilt — their false-promise table rows are deleted this cycle.
   # Windows Media Audio
   --enable-decoder=wmalossless
   --enable-decoder=wmav1
@@ -214,12 +242,16 @@ COMMON_FLAGS=(
   --enable-decoder=pcm_s32be
   --enable-decoder=pcm_f32be
   --enable-decoder=pcm_bluray
-  # ADPCM / telephony
-  --enable-decoder=adpcm_ms
-  --enable-decoder=adpcm_ima_wav
-  --enable-decoder=g726
-  --enable-decoder=g729
-  --enable-decoder=gsm_ms
+  # PCM variants advertised in CodecCapabilities.pcmCodecs for Direct Play — added
+  # 2026-07 (FFmpeg review 0.1a / MTX-001). Missing before → Jellyfin approved Direct
+  # Play → avcodec_find_decoder nil → permanent SILENT AUDIO with no user error.
+  --enable-decoder=pcm_alaw
+  --enable-decoder=pcm_mulaw
+  --enable-decoder=pcm_u8
+  --enable-decoder=pcm_f64le
+  --enable-decoder=pcm_f64be
+  # adpcm_ms/adpcm_ima_wav/g726/g729/gsm_ms dropped (MTX-011): in no capability table,
+  # reachable only via the unknown-codec fallback "by accident".
 
   # =========================================================================
   # SUBTITLE DECODERS
@@ -230,8 +262,16 @@ COMMON_FLAGS=(
   --enable-decoder=srt
   --enable-decoder=subrip
   --enable-decoder=webvtt
-  --enable-decoder=mov_text     # MP4 tx3g text subtitles
-  --enable-decoder=ttml          # TTML text subtitles
+  --enable-decoder=movtext      # MP4 tx3g text subtitles. NAME FIX 2026-07 (BUG-0041): the config
+                                # name is `movtext` (from ff_movtext_decoder); the old `mov_text` left
+                                # CONFIG_MOVTEXT_DECODER=0 since n8.1.1 (never compiled). Re-add
+                                # AV_CODEC_ID_MOV_TEXT to SubtitleDecodingCoordinator after this rebuild.
+  --enable-decoder=text          # Raw text subtitles (MKV S_TEXT/ASCII) — added 2026-07
+                                 # (FFmpeg review 0.4a / MTX-005): AV_CODEC_ID_TEXT is in the
+                                 # coordinator's supported set; the missing decoder rendered nothing.
+  # ttml dropped (0.4a / MTX-005): FFmpeg n8.1.2 ships only a TTML ENCODER (ff_ttml_encoder,
+  # no decoder — verified in libavcodec/allcodecs.c) so --enable-decoder=ttml was a no-op. The
+  # "ttml" advert is removed from createSubtitleProfiles + the coordinator's textCodecIds this cycle.
   --enable-decoder=microdvd      # MicroDVD text subtitles
   --enable-decoder=sami          # SAMI/SMI text subtitles
   # Bitmap subtitles (PGS/VOBSUB for burn-in via overlay filter)
@@ -262,36 +302,26 @@ COMMON_FLAGS=(
   # =========================================================================
   # BITSTREAM FILTERS
   # =========================================================================
-  --enable-bsf=h264_mp4toannexb   # H.264 MP4 to Annex-B conversion
-  --enable-bsf=hevc_mp4toannexb   # HEVC MP4 to Annex-B conversion
-  --enable-bsf=av1_frame_merge    # AV1 temporal unit assembly
-  --enable-bsf=av1_metadata       # AV1 metadata injection
+  --enable-bsf=h264_mp4toannexb   # H.264 MP4 to Annex-B conversion (FFmpeg auto-insert consumer)
+  --enable-bsf=hevc_mp4toannexb   # HEVC MP4 to Annex-B conversion (FFmpeg auto-insert consumer)
+  --enable-bsf=av1_frame_merge    # AV1 temporal unit assembly (dav1d Path B)
   --enable-bsf=vp9_superframe     # VP9 superframe handling
-  --enable-bsf=opus_metadata      # Opus header rewriting
-  --enable-bsf=aac_adtstoasc      # AAC ADTS to ASC conversion
-  --enable-bsf=extract_extradata  # Codec extradata extraction (Atmos detection)
-  --enable-bsf=prores_metadata    # ProRes metadata
-  --enable-bsf=dnxhd_metadata     # DNxHD metadata
+  --enable-bsf=aac_adtstoasc      # AAC ADTS to ASC conversion (mp4 muxer auto-insert)
+  --enable-bsf=extract_extradata  # Codec extradata (parameter-set) extraction
+  # NOTE (USE-14): Atmos detection reads the codecpar profile, NOT a bitstream filter.
+  # av1_metadata/opus_metadata/prores_metadata/dnxhd_metadata BSFs dropped 2026-07
+  # (FFmpeg review MTX-011): zero av_bsf_* call sites AND not auto-inserted by the
+  # mp4/mov muxer (verified in libavformat/movenc.c + mux.c for n8.1.2).
 
   # =========================================================================
-  # FILTERS (libavfilter — all LGPL, zero license change)
+  # FILTERS (libavfilter) — REMOVED 2026-07 (FFmpeg review §5 / MTX-010)
   # =========================================================================
-  --enable-avfilter
-  --enable-filter=scale          # Video scaling
-  --enable-filter=format         # Pixel format conversion
-  --enable-filter=aformat        # Audio format conversion
-  --enable-filter=asetnsamples   # Audio sample count adjustment
-  --enable-filter=cropdetect     # Black bar detection for cinema mode
-  --enable-filter=yadif          # Deinterlacing (standard quality)
-  --enable-filter=yadif_videotoolbox  # VT-accelerated deinterlacing (broadcast/MPEG-TS content)
-  --enable-filter=bwdif          # Deinterlacing (higher quality, Bob Weaver)
-  --enable-filter=loudnorm       # EBU R128 audio normalization
-  --enable-filter=ebur128        # Loudness measurement (loudnorm dependency)
-  --enable-filter=atempo         # Audio tempo/pitch correction for speed-ramped playback (1.5x/2x)
-  --enable-filter=overlay        # Bitmap subtitle compositing (PGS/VOBSUB)
-  --enable-filter=volume         # Audio volume adjustment
-  --enable-filter=anull          # Audio null filter (filter graph support)
-  --enable-filter=null           # Video null filter (filter graph support)
+  # --enable-avfilter and all --enable-filter entries dropped: the entire library
+  # had ZERO avfilter_* / buffersrc / buffersink call sites in the app. The features
+  # those filters implied are all done elsewhere: cropdetect→MetalCropAnalyzer,
+  # overlay→ASBDL bitmap compositing, volume/atempo→AVFoundation, scale/format→
+  # swscale + JVPixelConvert.c. libavfilter.xcframework is no longer produced/embedded.
+  # (--disable-avfilter is implied by --disable-everything; no explicit flag needed.)
 
   # === RESAMPLING & CONVERSION ===
   --enable-swscale               # Video scaling/pixel format conversion
@@ -305,11 +335,12 @@ COMMON_FLAGS=(
   # =========================================================================
   --enable-videotoolbox          # FFmpeg VT hwaccel for HEVC/H.264 decode (PathDVideoDecoder)
   --enable-hwaccel=hevc_videotoolbox      # HEVC: display-order PTS via FFmpeg DPB (PathDVideoDecoder)
-  --enable-hwaccel=h264_videotoolbox      # H.264: available, currently unused (ASBDL handles h264)
-  --enable-hwaccel=mpeg2_videotoolbox     # MPEG-2: hardware VT decode (broadcast/MPEG-TS content)
-  --enable-hwaccel=mpeg4_videotoolbox     # MPEG-4 Part 2: hardware VT decode (older Jellyfin libraries)
+  --enable-hwaccel=h264_videotoolbox      # H.264: REQUIRED — every non-AVI Annex-B H.264 (MPEG-TS/PS)
+                                          # engages this via PathDVideoDecoder needsHWAccel (MTX-007).
   --enable-hwaccel=prores_videotoolbox    # ProRes: hardware VT decode (professional/MXF content)
-  --enable-hwaccel=vp9_videotoolbox       # VP9: VT hwaccel (M4+ hardware; M2 falls back to software)
+  # mpeg2/mpeg4/vp9_videotoolbox hwaccels dropped 2026-07 (FFmpeg review Q1/MTX-011): never
+  # engaged — MPEG-2/MPEG-4-Part2 are forced software by design, Apple Silicon M2 has no hardware
+  # block for them or VP9 (they fall back to software regardless), and Path B never sets hw_device_ctx.
   --disable-audiotoolbox         # App handles audio via AVAudioEngine
   --disable-schannel             # Windows TLS (not applicable)
   --disable-gnutls               # We use SecureTransport instead
@@ -498,10 +529,10 @@ build_target() {
   local arch_flag=""
   if [[ "${sdk}" == "xros" ]]; then
     target_triple="arm64-apple-xros${VISIONOS_DEPLOYMENT_TARGET}"
-    arch_flag="--arch=arm64 --cpu=armv8 --enable-neon"
+    arch_flag="--arch=arm64 --cpu=armv8"  # --enable-neon comes from COMMON_FLAGS (deduped, RES-03)
   elif [[ "${sdk}" == "xrsimulator" ]]; then
     target_triple="arm64-apple-xros${VISIONOS_DEPLOYMENT_TARGET}-simulator"
-    arch_flag="--arch=arm64 --cpu=armv8 --enable-neon"
+    arch_flag="--arch=arm64 --cpu=armv8"  # --enable-neon comes from COMMON_FLAGS (deduped, RES-03)
   fi
 
   echo "   Target: ${target_triple} (${sdk})"
@@ -538,7 +569,7 @@ build_target() {
   ./configure \
     --sysroot="${sysroot}" \
     --prefix="${out_dir}" \
-    --extra-cflags="-target ${target_triple} -isysroot ${sysroot} -O3 -march=armv8-a+simd -mcpu=apple-m2 -ffast-math" \
+    --extra-cflags="-target ${target_triple} -isysroot ${sysroot} -O3 -march=armv8-a+simd -mcpu=apple-m2" \
     --extra-ldflags="-target ${target_triple} -isysroot ${sysroot}" \
     ${arch_flag} \
     "${COMMON_FLAGS[@]}"
@@ -567,7 +598,7 @@ fix_install_names() {
   local dylib="$1"
 
   # Versioned:Unversioned pairs for our 6 libraries (bash 3.2 compatible)
-  local pairs="libavcodec.62:libavcodec libavformat.62:libavformat libavutil.60:libavutil libswresample.6:libswresample libswscale.9:libswscale libavfilter.11:libavfilter"
+  local pairs="libavcodec.62:libavcodec libavformat.62:libavformat libavutil.60:libavutil libswresample.6:libswresample libswscale.9:libswscale"
 
   # Fix self install name (the -id)
   local current_id
@@ -599,8 +630,8 @@ create_xcframeworks() {
   local sim_headers="${BUILD_DIR}/simulator/include"
   local output_dir="${ROOT_DIR}/Jelly_ffmpeg"
 
-  # All 6 libraries including libavfilter
-  local libs=("libavcodec" "libavformat" "libavutil" "libswresample" "libswscale" "libavfilter")
+  # 5 FFmpeg libraries (libavfilter dropped 2026-07, MTX-010; dav1d is static-in-libavcodec)
+  local libs=("libavcodec" "libavformat" "libavutil" "libswresample" "libswscale")
 
   echo "Creating XCFrameworks (dynamic libraries)..."
 
@@ -694,7 +725,21 @@ create_xcframeworks() {
     fi
   done
 
-  echo "All XCFrameworks created"
+  echo "All XCFrameworks created (dylib form)"
+
+  # ---- Convert dylib-form → framework-form IN PLACE (App Store ITMS-90426) --------
+  # The committed/shipped artifact set is framework-form. Chaining the wrap step here
+  # (FFmpeg review BLD-004/EFF-005) means a fresh machine reproduces the shipped set
+  # end-to-end with no manual post-step. The wrap script rewrites @rpath install names +
+  # inter-library references to framework form and re-signs each bundle ad-hoc.
+  echo ""
+  echo "Wrapping dylib slices as .framework bundles (framework-form packaging)..."
+  if ! bash "${ROOT_DIR}/scripts/wrap-ffmpeg-dylibs-as-frameworks.sh"; then
+    echo "ERROR: framework wrap step failed — the xcframeworks are dylib-form and will be"
+    echo "       rejected by App Store Connect (ITMS-90426)."
+    echo "       See scripts/wrap-ffmpeg-dylibs-as-frameworks.sh"
+    exit 1
+  fi
 }
 
 copy_headers() {
@@ -719,9 +764,9 @@ copy_headers() {
 
   # Verify critical headers
   local critical_headers=(
-    "libavfilter/avfilter.h"
     "libavformat/avformat.h"
     "libavcodec/avcodec.h"
+    "libswresample/swresample.h"
   )
   for hdr in "${critical_headers[@]}"; do
     if [ -f "${headers_dst}/${hdr}" ]; then
@@ -758,12 +803,24 @@ main() {
   echo "================================================================"
   echo "  FFmpeg:     ${FFMPEG_TAG}"
   echo "  Target:     visionOS ${VISIONOS_DEPLOYMENT_TARGET} (arm64 device + simulator)"
-  echo "  Libraries:  6 XCFrameworks (dynamic, LGPL 2.1+)"
+  echo "  Libraries:  5 XCFrameworks (dynamic, LGPL 2.1+; dav1d static-in-libavcodec)"
   echo "  License:    LGPL 2.1+ (no --enable-gpl)"
   echo "  TLS:        SecureTransport (Apple Security.framework)"
   echo "  Network:    Native HTTPS + custom AVIO (dual path)"
   echo "================================================================"
   echo ""
+
+  # ---- Toolchain preflight (EFF-005/010): fail fast with a fix hint, not mid-run ----
+  local missing=()
+  for tool in meson ninja pkg-config; do
+    command -v "${tool}" >/dev/null 2>&1 || missing+=("${tool}")
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "ERROR: missing build tool(s): ${missing[*]}"
+    echo "       dav1d is built from source via meson/ninja and FFmpeg resolves it via pkg-config."
+    echo "       Install with:  brew install ${missing[*]}"
+    exit 1
+  fi
 
   echo "Cleaning old builds..."
   clean || true
@@ -818,7 +875,7 @@ main() {
   echo ""
   echo "Final Verification..."
   local output_dir="${ROOT_DIR}/Jelly_ffmpeg"
-  local libs=("libavcodec" "libavformat" "libavutil" "libswresample" "libswscale" "libavfilter")
+  local libs=("libavcodec" "libavformat" "libavutil" "libswresample" "libswscale")
   local all_valid=true
 
   for lib in "${libs[@]}"; do
@@ -836,13 +893,14 @@ main() {
     echo "================================================================"
     echo "  BUILD SUCCEEDED"
     echo "================================================================"
-    echo "  Video:      H.264, HEVC, VP9, AV1 (libdav1d), ProRes, DNxHD, VC-1"
-    echo "  Audio:      AAC, AC3/EAC3, FLAC, TrueHD, DTS, Opus, Vorbis, WMA"
-    echo "  Subtitles:  ASS/SSA, SRT, WebVTT, PGS, VOBSUB, DVB"
-    echo "  Containers: MKV, WebM, TS, MP4, MOV, MXF, AVI, FLV, OGG, HLS"
-    echo "  Filters:    cropdetect, yadif, bwdif, loudnorm, overlay, volume"
-    echo "  Network:    HTTPS (SecureTransport TLS), HTTP; HLS via demuxer (no hls:// protocol in 8.1+)"
-    echo "  Output:     ${output_dir}/"
+    echo "  FFmpeg:     ${FFMPEG_TAG}  (dav1d ${DAV1D_TAG}, static-linked into libavcodec)"
+    echo "  Video:      H.264, HEVC, VP9, VP8, AV1 (libdav1d), ProRes, MPEG-2/4, Theora"
+    echo "  Audio:      AAC, AC3/EAC3, FLAC, TrueHD/MLP, DTS, Opus, Vorbis, WMA, WavPack, MP3/MP2,"
+    echo "              Speex, PCM (s16/s24/s32/f32/f64 LE+BE, u8, alaw/mulaw, bluray)"
+    echo "  Subtitles:  ASS/SSA, SRT, SubRip, WebVTT, MOV_TEXT, TEXT, MicroDVD, SAMI, PGS, VOBSUB, DVB"
+    echo "  Containers: MKV, WebM, TS, PS, MP4, MOV, MXF, AVI, FLV, OGG, HLS"
+    echo "  Network:    HTTPS (SecureTransport TLS), HTTP, crypto+data (AES-128 HLS); HLS via demuxer"
+    echo "  Output:     ${output_dir}/ (5 framework-form xcframeworks; libavfilter dropped)"
     echo "================================================================"
   else
     echo "Build verification failed"

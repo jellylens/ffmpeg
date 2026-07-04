@@ -34,7 +34,7 @@ Two files are modified relative to upstream n8.1.2. The exact diff is in
 - `libavcodec/videotoolbox.c` — guard `kCVPixelBufferOpenGLESCompatibilityKey`
   behind `#if !TARGET_OS_VISION` (visionOS has no OpenGL ES).
 - `libavformat/tls_securetransport.c` — skip `SSLClose` on an aborted handshake
-  (SecureTransport NULL-deref, JellyVision defect #23).
+  (SecureTransport NULL-deref, JellyLens defect #23).
 
 The modified files are included in the source tarball above.
 

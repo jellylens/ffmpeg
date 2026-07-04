@@ -30,7 +30,7 @@ index f52fc97..8f3c2fb 100644
      TLSContext *c = h->priv_data;
      if (c->ssl_context) {
 -        SSLClose(c->ssl_context);
-+        /* JellyVision #23: SSLClose on an aborted handshake NULL-derefs in
++        /* JellyLens #23: SSLClose on an aborted handshake NULL-derefs in
 +         * SecureTransport (tls_handshake_close -> SSLSendAlert). Skip close_notify
 +         * unless the handshake completed; releasing the context is always safe. */
 +        if (c->handshake_done)

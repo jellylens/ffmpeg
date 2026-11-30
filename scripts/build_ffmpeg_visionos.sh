@@ -18,7 +18,9 @@
 # ARCHITECTURE:
 #   FFmpeg is used for DEMUXING + software audio/video decode.
 #   Video decode uses Apple VideoToolbox directly (not FFmpeg's VT wrapper).
-#   AV1 software decode uses libdav1d (2-3x faster than FFmpeg built-in on M2).
+#   AV1 software decode uses libdav1d (2-3x faster than FFmpeg built-in on M2);
+#   libdav1d stays the software AV1 decoder although the native av1 decoder is compiled in
+#   as the av1_videotoolbox hwaccel host (K15).
 #   Network I/O uses BOTH FFmpeg native HTTPS and custom AVIO (FFmpegCachingProtocol):
 #     - Native HTTPS: MKV/WebM (FFmpeg handles EBML streaming robustly)
 #     - Custom AVIO:  MP4/MOV (caching benefits seek-heavy moov parsing)
@@ -35,15 +37,11 @@
 #   - Meson + Ninja required: brew install meson ninja
 #   - License: BSD 2-clause (compatible with LGPL)
 #
-# Default version: n8.1.2 (override with FFMPEG_TAG env).
-#   n8.1.2 (2026-06-17) fixes CVE-2026-8461 + CVE-2026-30999 and adds H.264/HEVC
-#   global pixel-safety limits + malformed-AAC rejection — codecs we feed untrusted
-#   server bytes. Same 8.1 branch → ABI-compatible drop-in, identical configure line.
-# UPDATE CADENCE (FFmpeg review ALT-08): rebuild on every 8.1.x point release; watch
-#   https://ffmpeg.org/download.html (or the Debian tracker filtered to
-#   matroska/mov/mpegts/hls + h264/hevc/vp9/aac/ac3/eac3/dca/truehd). Do NOT track
-#   master — Rules 23/24 are device-calibrated against release semantics. Republish
-#   the matching LGPL source release on every rebuild (THIRD_PARTY_LICENSES/FFMPEG_SOURCE.md).
+# Default version: n9.0.2-982-g836df4e858 = release/9.0 commit 836df4e858 (owner Q-FFMPEG-1125 = B: the release/9.0
+# backports after n9.0.2, no n9.0.3 tag existed on 2026-11-27; audit: docs/ffmpeg-release-9-0-backports.md).
+# Only the explicitly pinned refs below are accepted: signed tags, or ONE audited commit snapshot fetched by its id.
+# Do not track master or a branch head: the shipped source must remain reproducible and publishable under
+# the LGPL source-offer process in THIRD_PARTY_LICENSES/FFMPEG_SOURCE.md.
 # SDK NOTE: the shipped slices are built against whatever XROS SDK `xcrun` resolves
 #   (e.g. 26.5) while the deployment target / MinimumOSVersion stays 26.2 — the SDK
 #   floats above the min target, which is expected and App-Store-accepted.
@@ -54,12 +52,66 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FFMPEG_SRC="${ROOT_DIR}/build/ffmpeg-src"
 BUILD_DIR="${ROOT_DIR}/build/ffmpeg-build"
-FFMPEG_TAG="${FFMPEG_TAG:-n8.1.2}"
+FFMPEG_GIT_URL="https://git.ffmpeg.org/ffmpeg.git"
+if [ -n "${FFMPEG_TAG:-}" ]; then
+  echo "ERROR: FFMPEG_TAG was renamed FFMPEG_REF (a ref is a signed tag or a pinned commit snapshot)." >&2
+  exit 2
+fi
+FFMPEG_REF="${FFMPEG_REF:-n9.0.2-982-g836df4e858}"
 VISIONOS_DEPLOYMENT_TARGET="26.2"
+
+# Tag refs: signed tag, verified with `git verify-tag`. Snapshot refs (FFMPEG_SNAPSHOT=1): a branch commit has no
+# signed tag, so it is fetched by FFMPEG_COMMIT itself and verified with `git rev-parse HEAD`.
+FFMPEG_SNAPSHOT=0
+FFMPEG_PATCH_DIR="${ROOT_DIR}/scripts/ffmpeg-patches/${FFMPEG_REF#n}"
+case "${FFMPEG_REF}" in
+  n8.1.2)
+    FFMPEG_COMMIT="38b88335f99e76ed89ff3c93f877fdefce736c13"
+    FFMPEG_ABI_MAJORS="62,62,60,6,9"
+    ;;
+  n9.0.1)
+    FFMPEG_COMMIT="bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa"
+    FFMPEG_ABI_MAJORS="63,63,61,7,10"
+    ;;
+  n9.0.2)
+    # Signed tag (git verify-tag: EdDSA DD1EC9E8DE085C629B3E1846B18E8928B3948D64, same signer as n9.0.1).
+    FFMPEG_COMMIT="946fcce07b6dcd0331c8cc609192aeff5e1924f8"
+    FFMPEG_ABI_MAJORS="63,63,61,7,10"
+    ;;
+  n9.0.2-982-g836df4e858)
+    # release/9.0 head on 2026-11-27 (982 commits after the signed n9.0.2, RELEASE says 9.0.3 but no tag yet).
+    # The n9.0.2 patches apply unchanged (git apply --check PASS, 2026-11-27).
+    FFMPEG_COMMIT="836df4e85894b757debe268f84ffc08c57623a73"
+    FFMPEG_ABI_MAJORS="63,63,61,7,10"
+    FFMPEG_SNAPSHOT=1
+    FFMPEG_PATCH_DIR="${ROOT_DIR}/scripts/ffmpeg-patches/9.0.2"
+    ;;
+  *)
+    echo "ERROR: unsupported FFMPEG_REF=${FFMPEG_REF}; add pinned commit, ABI majors, and versioned patches first." >&2
+    exit 2
+    ;;
+esac
 
 # dav1d: same major as Homebrew for predictable behavior (override with DAV1D_TAG)
 DAV1D_SRC="${ROOT_DIR}/build/dav1d-src"
-DAV1D_TAG="${DAV1D_TAG:-1.5.3}"
+DAV1D_TAG="${DAV1D_TAG:-1.5.4}"
+# A tag is movable, so the fetched source is verified against a pinned commit (same pattern as
+# FFMPEG_COMMIT). Overriding DAV1D_TAG requires DAV1D_COMMIT (or a new case entry).
+if [ -z "${DAV1D_COMMIT:-}" ]; then
+  case "${DAV1D_TAG}" in
+    1.5.4)
+      # Commit the annotated tag peels to (git ls-remote ... refs/tags/1.5.4^{}); tag object is 191bdda98ec3.
+      DAV1D_COMMIT="54706fc6bc0cdecab7e9593974a4039cc038fca7"
+      ;;
+    *)
+      echo "ERROR: unsupported DAV1D_TAG=${DAV1D_TAG} without DAV1D_COMMIT; add a pinned commit case or set DAV1D_COMMIT to the expected 40-hex commit." >&2
+      exit 2
+      ;;
+  esac
+fi
+# Parallel compile jobs for dav1d and FFmpeg (default: all cores). Shared build hosts cap heavy jobs at 4
+# (host admission rule), e.g. `FFMPEG_BUILD_JOBS=4 bash scripts/build_ffmpeg_visionos.sh`.
+FFMPEG_BUILD_JOBS="${FFMPEG_BUILD_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 DAV1D_PREFIX_XROS="${ROOT_DIR}/build/dav1d-prefix-xros"
 DAV1D_PREFIX_XRSIM="${ROOT_DIR}/build/dav1d-prefix-xrsimulator"
 
@@ -169,23 +221,29 @@ COMMON_FLAGS=(
   --enable-decoder=vp9         # No hardware decode on Vision Pro M2 — software only
   --enable-decoder=vp8         # Legacy WebM codec — software only
   --enable-decoder=libdav1d    # AV1 via dav1d (2-3x faster than built-in on M2)
-                               # NOTE: av1_videotoolbox hwaccel is intentionally NOT enabled.
-                               # M1/M2 have NO VideoToolbox AV1 decoder (not hardware, not software).
-                               # AV1 routes to Path B (FFmpegPipeline) via libdav1d on M1/M2.
-                               # M3+ hardware AV1 can be added when it's supported in FFmpeg stable.
-  # av1 (native) decoder dropped 2026-07 (FFmpeg review RES-10/ALT-03): it is a
-  # hwaccel-HOST decoder and we compile no AV1 hwaccel, so it cannot software-decode;
-  # FFmpegVideoDecoder selects libdav1d by name. libdav1d + the av1 parser + av1
-  # frame_merge/superframe BSFs remain the AV1 path (Rule 15 unchanged).
+                               # libdav1d stays the software AV1 decoder (Rule 15).
+                               # avcodec_find_decoder(AV_CODEC_ID_AV1) returns the first AV1 decoder in
+                               # libavcodec/allcodecs.c order (NOT configure-flag order); n9.0.2 (and the pinned snapshot) lists
+                               # ff_libdav1d_decoder before ff_av1_decoder, so the plain find_decoder call
+                               # sites (CropDetector, extractor, PathDVideoDecoder, CodecCapabilities)
+                               # keep resolving to libdav1d. FFmpegDecoderAvailabilityTests pins the
+                               # resolved name; re-check on every FFmpeg bump.
+  --enable-decoder=av1         # K15/K14: native av1 = hwaccel HOST for av1_videotoolbox below (it cannot
+                               # software-decode without a hwaccel). Not selected for software decode.
+  # (The native av1 decoder was dropped 2026-07, FFmpeg review RES-10/ALT-03, and is re-added by K15
+  # solely as the av1_videotoolbox hwaccel host; libdav1d + the av1 parser + av1 frame_merge/superframe
+  # BSFs remain the software AV1 path, Rule 15 unchanged.)
   # Professional formats
   --enable-decoder=prores
   --enable-decoder=prores_aw
   --enable-decoder=prores_ks
   # dnxhd dropped (MTX-011): unadvertised, no capability set, no consumer.
   # Legacy formats
-  # vc1/wmv3 decoders dropped (FFmpeg review 0.7a / MTX-009): policy-dead — Task-D
-  # hard-blocks vc1 (wmv3 normalizes → vc1) BEFORE any pipeline (Rule 31). The vc1
-  # PARSER stays (parsers section below) for the MPEG-TS clear-error identification probe.
+  # vc1/wmv3 decoders re-added by K15 (D43: VC-1 direct play via FFmpeg software decode; they were
+  # dropped 2026-07 as policy-dead under the old Task-D hard-block, FFmpeg review 0.7a / MTX-009).
+  # wmv3 = VC-1 Simple/Main, vc1 = Advanced. The vc1 parser is in the parsers section below.
+  --enable-decoder=vc1
+  --enable-decoder=wmv3
   --enable-decoder=mpeg2video
   --enable-decoder=mpeg4
   --enable-decoder=msmpeg4v2
@@ -338,6 +396,8 @@ COMMON_FLAGS=(
   --enable-hwaccel=h264_videotoolbox      # H.264: REQUIRED — every non-AVI Annex-B H.264 (MPEG-TS/PS)
                                           # engages this via PathDVideoDecoder needsHWAccel (MTX-007).
   --enable-hwaccel=prores_videotoolbox    # ProRes: hardware VT decode (professional/MXF content)
+  --enable-hwaccel=av1_videotoolbox       # K15/K14: AV1 hardware decode on M3+ (M1/M2 have none; libdav1d stays
+                                          # the M2 software decoder, Rule 15). Host = native av1 decoder above.
   # mpeg2/mpeg4/vp9_videotoolbox hwaccels dropped 2026-07 (FFmpeg review Q1/MTX-011): never
   # engaged — MPEG-2/MPEG-4-Part2 are forced software by design, Apple Silicon M2 has no hardware
   # block for them or VP9 (they fall back to software regardless), and Path B never sets hw_device_ctx.
@@ -360,82 +420,43 @@ clean() {
 
 fetch_src() {
   mkdir -p "${BUILD_DIR}"
-  if [ ! -d "${FFMPEG_SRC}" ]; then
-    echo "   Cloning FFmpeg from git.ffmpeg.org..."
-    git clone --depth 1 --branch "${FFMPEG_TAG}" https://git.ffmpeg.org/ffmpeg.git "${FFMPEG_SRC}"
+  if [ "${FFMPEG_SNAPSHOT}" = 1 ]; then
+    echo "   Fetching FFmpeg ${FFMPEG_REF} (commit ${FFMPEG_COMMIT}) from git.ffmpeg.org..."
+    git init -q "${FFMPEG_SRC}"
+    git -C "${FFMPEG_SRC}" fetch --depth 1 "${FFMPEG_GIT_URL}" "${FFMPEG_COMMIT}"
+    git -C "${FFMPEG_SRC}" checkout -q --detach FETCH_HEAD
+  else
+    echo "   Cloning FFmpeg ${FFMPEG_REF} from git.ffmpeg.org..."
+    git clone --depth 1 --branch "${FFMPEG_REF}" "${FFMPEG_GIT_URL}" "${FFMPEG_SRC}"
   fi
-  # PATCH: visionOS has no OpenGL ES — guard both OpenGL CVPixelBuffer keys.
-  # kCVPixelBufferOpenGLESCompatibilityKey (TARGET_OS_IPHONE branch) and
-  # kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey (macOS else branch) are both
-  # unavailable on xros. The correct fix is to skip the GLES key on visionOS only.
-  python3 - "${FFMPEG_SRC}/libavcodec/videotoolbox.c" <<'PYEOF'
-import sys, re
-path = sys.argv[1]
-with open(path) as f:
-    src = f.read()
-old = (
-    '#if TARGET_OS_IPHONE\n'
-    '    CFDictionarySetValue(buffer_attributes, kCVPixelBufferOpenGLESCompatibilityKey, kCFBooleanTrue);\n'
-    '#else\n'
-    '    CFDictionarySetValue(buffer_attributes, kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey, kCFBooleanTrue);\n'
-    '#endif'
-)
-new = (
-    '#if TARGET_OS_IPHONE\n'
-    '#if !TARGET_OS_VISION\n'
-    '    /* kCVPixelBufferOpenGLESCompatibilityKey unavailable on visionOS (no OpenGL ES) */\n'
-    '    CFDictionarySetValue(buffer_attributes, kCVPixelBufferOpenGLESCompatibilityKey, kCFBooleanTrue);\n'
-    '#endif\n'
-    '#else\n'
-    '    CFDictionarySetValue(buffer_attributes, kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey, kCFBooleanTrue);\n'
-    '#endif'
-)
-if old in src:
-    src = src.replace(old, new, 1)
-    with open(path, 'w') as f:
-        f.write(src)
-    print("videotoolbox.c: visionOS OpenGL ES patch applied")
-elif new in src:
-    print("videotoolbox.c: visionOS OpenGL ES patch already present")
-else:
-    print("WARNING: videotoolbox.c: expected pattern not found — patch skipped")
-PYEOF
-  # PATCH: defect #23 (2026-06-10 crash triplet) — SSLClose on an interrupt-aborted
-  # handshake NULL-derefs inside SecureTransport (SSLSendAlert ← tls_handshake_close
-  # ← SSLClose). The 5s interrupt aborts SSLHandshake mid-flight on a starved server;
-  # tls_close then calls SSLClose on the half-negotiated context → EXC_BAD_ACCESS 0x0
-  # on com.jellylens.ffmpeg.read. Guard: only send close_notify (SSLClose) when the
-  # handshake actually completed; CFRelease alone is safe on any context state.
-  python3 - "${FFMPEG_SRC}/libavformat/tls_securetransport.c" <<'PYEOF'
-import sys
-path = sys.argv[1]
-with open(path) as f:
-    src = f.read()
-patches = [
-    # 1. Track handshake completion in TLSContext (priv_data is zero-initialized).
-    ("    int lastErr;\n} TLSContext;",
-     "    int lastErr;\n    int handshake_done;\n} TLSContext;"),
-    # 2. Never SSLClose a context whose handshake did not complete.
-    ("    if (c->ssl_context) {\n        SSLClose(c->ssl_context);\n        CFRelease(c->ssl_context);\n    }",
-     "    if (c->ssl_context) {\n        /* JellyLens #23: SSLClose on an aborted handshake NULL-derefs in\n         * SecureTransport (tls_handshake_close -> SSLSendAlert). Skip close_notify\n         * unless the handshake completed; releasing the context is always safe. */\n        if (c->handshake_done)\n            SSLClose(c->ssl_context);\n        CFRelease(c->ssl_context);\n    }"),
-    # 3. Mark completion at the single handshake-success exit.
-    ("        if (status == noErr) {\n            break;",
-     "        if (status == noErr) {\n            c->handshake_done = 1;\n            break;"),
-]
-applied = 0
-for old, new in patches:
-    if new in src:
-        applied += 1
-        continue
-    if old not in src:
-        print(f"ERROR: tls_securetransport.c: anchor not found for patch {applied + 1} — ABORTING")
-        sys.exit(1)
-    src = src.replace(old, new, 1)
-    applied += 1
-with open(path, 'w') as f:
-    f.write(src)
-print(f"tls_securetransport.c: handshake-guard patch OK ({applied}/3 hunks)")
-PYEOF
+
+  local actual_commit
+  actual_commit="$(git -C "${FFMPEG_SRC}" rev-parse HEAD)"
+  if [ "${actual_commit}" != "${FFMPEG_COMMIT}" ]; then
+    echo "ERROR: ${FFMPEG_REF} resolved to ${actual_commit}, expected ${FFMPEG_COMMIT}" >&2
+    exit 1
+  fi
+  if [ "${FFMPEG_SNAPSHOT}" != 1 ]; then
+    git -C "${FFMPEG_SRC}" verify-tag "${FFMPEG_REF}"
+  fi
+  # ffbuild/version.sh takes the version from VERSION first, as in FFmpeg release tarballs, so the binaries and
+  # ffversion.h report exactly the pinned ref whatever the clone depth (a shallow fetch has no tags to describe).
+  printf '%s\n' "${FFMPEG_REF}" > "${FFMPEG_SRC}/VERSION"
+
+  if [ ! -d "${FFMPEG_PATCH_DIR}" ]; then
+    echo "ERROR: missing required patch directory: ${FFMPEG_PATCH_DIR}" >&2
+    exit 1
+  fi
+  local patches=("${FFMPEG_PATCH_DIR}"/*.patch)
+  if [ ! -e "${patches[0]}" ]; then
+    echo "ERROR: no required patches found in ${FFMPEG_PATCH_DIR}" >&2
+    exit 1
+  fi
+  for patch in "${patches[@]}"; do
+    echo "   Applying $(basename "${patch}")..."
+    git -C "${FFMPEG_SRC}" apply --check "${patch}"
+    git -C "${FFMPEG_SRC}" apply "${patch}"
+  done
 }
 
 fetch_dav1d_src() {
@@ -443,6 +464,12 @@ fetch_dav1d_src() {
   if [ ! -d "${DAV1D_SRC}" ]; then
     echo "   Cloning dav1d ${DAV1D_TAG}..."
     git clone --depth 1 --branch "${DAV1D_TAG}" https://code.videolan.org/videolan/dav1d.git "${DAV1D_SRC}"
+  fi
+  local actual_commit
+  actual_commit="$(git -C "${DAV1D_SRC}" rev-parse HEAD)"
+  if [ "${actual_commit}" != "${DAV1D_COMMIT}" ]; then
+    echo "ERROR: dav1d source ${DAV1D_SRC} (${DAV1D_TAG}) is at ${actual_commit}, expected ${DAV1D_COMMIT}" >&2
+    exit 1
   fi
 }
 
@@ -501,9 +528,7 @@ CROSSINI
     -Denable_docs=false \
     --cross-file="${cross_ini}"
 
-  local num_cores
-  num_cores=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
-  ninja -C "${build_dir}" -j"${num_cores}"
+  ninja -C "${build_dir}" -j"${FFMPEG_BUILD_JOBS}"
   ninja -C "${build_dir}" install
   popd >/dev/null
 
@@ -575,11 +600,9 @@ build_target() {
     "${COMMON_FLAGS[@]}"
 
   # Build with all cores
-  local num_cores
-  num_cores=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
-  echo "   Compiling with ${num_cores} cores..."
+  echo "   Compiling with ${FFMPEG_BUILD_JOBS} jobs..."
 
-  if ! make -j"${num_cores}"; then
+  if ! make -j"${FFMPEG_BUILD_JOBS}"; then
     echo "Build failed for ${sdk}"
     echo "   Check ${FFMPEG_SRC}/ffbuild/config.log for details"
     popd >/dev/null
@@ -591,36 +614,33 @@ build_target() {
 }
 
 fix_install_names() {
-  # Rewrite versioned sonames to unversioned for XCFramework compatibility.
-  # FFmpeg embeds e.g. @rpath/libavcodec.62.dylib but XCFramework packages
-  # the file as libavcodec.dylib. Without this fix, dyld crashes at launch:
-  #   "Library not loaded: @rpath/libavcodec.62.dylib"
+  # Rewrite every versioned FFmpeg soname discovered in the staged binary. ABI majors
+  # intentionally come from the built artifact, not a hard-coded release table.
   local dylib="$1"
-
-  # Versioned:Unversioned pairs for our 6 libraries (bash 3.2 compatible)
-  local pairs="libavcodec.62:libavcodec libavformat.62:libavformat libavutil.60:libavutil libswresample.6:libswresample libswscale.9:libswscale"
-
-  # Fix self install name (the -id)
   local current_id
   current_id=$(otool -D "${dylib}" 2>/dev/null | tail -1)
-  for pair in ${pairs}; do
-    local versioned="${pair%%:*}"
-    local unversioned="${pair##*:}"
-    if echo "${current_id}" | grep -q "${versioned}.dylib"; then
-      install_name_tool -id "@rpath/${unversioned}.dylib" "${dylib}" 2>/dev/null || true
-      break
-    fi
-  done
+  case "${current_id}" in
+    @rpath/libavcodec.*.dylib|@rpath/libavformat.*.dylib|@rpath/libavutil.*.dylib|@rpath/libswresample.*.dylib|@rpath/libswscale.*.dylib)
+      local basename="${current_id#@rpath/}"
+      basename="${basename%%.*}"
+      install_name_tool -id "@rpath/${basename}.dylib" "${dylib}"
+      ;;
+    *)
+      echo "ERROR: unexpected FFmpeg install name in ${dylib}: ${current_id:-missing}" >&2
+      exit 1
+      ;;
+  esac
 
-  # Fix all cross-library references
-  for pair in ${pairs}; do
-    local versioned="${pair%%:*}"
-    local unversioned="${pair##*:}"
-    install_name_tool -change \
-      "@rpath/${versioned}.dylib" \
-      "@rpath/${unversioned}.dylib" \
-      "${dylib}" 2>/dev/null || true
-  done
+  local linked
+  while IFS= read -r linked; do
+    case "${linked}" in
+      @rpath/libavcodec.*.dylib|@rpath/libavformat.*.dylib|@rpath/libavutil.*.dylib|@rpath/libswresample.*.dylib|@rpath/libswscale.*.dylib)
+        local linked_basename="${linked#@rpath/}"
+        linked_basename="${linked_basename%%.*}"
+        install_name_tool -change "${linked}" "@rpath/${linked_basename}.dylib" "${dylib}"
+        ;;
+    esac
+  done < <(otool -L "${dylib}" | awk 'NR > 1 { print $1 }')
 }
 
 create_xcframeworks() {
@@ -633,16 +653,20 @@ create_xcframeworks() {
   # 5 FFmpeg libraries (libavfilter dropped 2026-07, MTX-010; dav1d is static-in-libavcodec)
   local libs=("libavcodec" "libavformat" "libavutil" "libswresample" "libswscale")
 
+  # `xcodebuild -create-xcframework` compiles nothing, but the host admission shim
+  # (scripts/lib/heavy-admission-bin/xcodebuild) appends `-jobs N` to every non-read-only call and
+  # -create-xcframework rejects it ("invalid argument '-jobs'"). For this packaging step (here and in the wrap
+  # script) xcodebuild resolves to the real binary the shim would exec; the compiles above stay capped by
+  # FFMPEG_BUILD_JOBS. Without the shim this is the xcodebuild already on PATH.
+  local packaging_bin="${BUILD_DIR}/packaging-bin"
+  rm -rf "${packaging_bin}"
+  mkdir -p "${packaging_bin}"
+  ln -s "${JL_HEAVY_XCODEBUILD_REAL:-$(command -v xcodebuild)}" "${packaging_bin}/xcodebuild"
+  local PATH="${packaging_bin}:${PATH}"
+
   echo "Creating XCFrameworks (dynamic libraries)..."
 
-  # Detect simulator availability
-  local has_simulator=false
-  if [ -f "${sim_lib}/libavcodec.dylib" ]; then
-    has_simulator=true
-    echo "   Device + Simulator (universal)"
-  else
-    echo "   Device-only (simulator build unavailable)"
-  fi
+  echo "   Device + Simulator (universal) required"
 
   # Create per-library header directories to avoid "Multiple commands produce" Xcode errors.
   # Each XCFramework gets only its own library's headers. Cross-library includes
@@ -657,11 +681,9 @@ create_xcframeworks() {
     if [ -d "${device_headers}/${lib}" ]; then
       cp "${device_headers}/${lib}"/*.h "${device_hdr_dir}/"
     fi
-    if [ "$has_simulator" = true ]; then
-      mkdir -p "${sim_hdr_dir}"
-      if [ -d "${sim_headers}/${lib}" ]; then
-        cp "${sim_headers}/${lib}"/*.h "${sim_hdr_dir}/"
-      fi
+    mkdir -p "${sim_hdr_dir}"
+    if [ -d "${sim_headers}/${lib}" ]; then
+      cp "${sim_headers}/${lib}"/*.h "${sim_hdr_dir}/"
     fi
   done
 
@@ -677,9 +699,8 @@ create_xcframeworks() {
       rm -rf "${xcfw_path}"
     fi
 
-    # Verify device library exists
-    if [ ! -f "${device_dylib}" ]; then
-      echo "ERROR: Missing ${device_dylib}"
+    if [ ! -f "${device_dylib}" ] || [ ! -f "${sim_dylib}" ]; then
+      echo "ERROR: Missing required slice for ${lib}: device=${device_dylib}, simulator=${sim_dylib}" >&2
       exit 1
     fi
 
@@ -699,21 +720,14 @@ create_xcframeworks() {
 
     # Create XCFramework with per-library headers and dereferenced dylibs
     echo "   ${lib}.xcframework..."
-    if [ "$has_simulator" = true ] && [ -f "${sim_dylib}" ]; then
-      cp -L "${sim_dylib}" "${staging}/sim/${lib}.dylib"
-      fix_install_names "${staging}/sim/${lib}.dylib"
-      xcodebuild -create-xcframework \
-        -library "${staging}/device/${lib}.dylib" \
-        -headers "${lib_device_headers}" \
-        -library "${staging}/sim/${lib}.dylib" \
-        -headers "${lib_sim_headers}" \
-        -output "${xcfw_path}"
-    else
-      xcodebuild -create-xcframework \
-        -library "${staging}/device/${lib}.dylib" \
-        -headers "${lib_device_headers}" \
-        -output "${xcfw_path}"
-    fi
+    cp -L "${sim_dylib}" "${staging}/sim/${lib}.dylib"
+    fix_install_names "${staging}/sim/${lib}.dylib"
+    xcodebuild -create-xcframework \
+      -library "${staging}/device/${lib}.dylib" \
+      -headers "${lib_device_headers}" \
+      -library "${staging}/sim/${lib}.dylib" \
+      -headers "${lib_sim_headers}" \
+      -output "${xcfw_path}"
 
     if [ -d "${xcfw_path}" ]; then
       local size
@@ -740,6 +754,7 @@ create_xcframeworks() {
     echo "       See scripts/wrap-ffmpeg-dylibs-as-frameworks.sh"
     exit 1
   fi
+  bash "${ROOT_DIR}/scripts/ffmpeg-artifact-manifest.sh" --expect "${FFMPEG_ABI_MAJORS}"
 }
 
 copy_headers() {
@@ -753,9 +768,20 @@ copy_headers() {
     return
   fi
 
-  # Remove old headers and copy fresh ones
+  # Expose only headers for the five frameworks we actually ship. FFmpeg's install
+  # tree also contains libavdevice/libavfilter headers even when those products are
+  # not embedded, which would advertise an unsupported API surface to the app.
+  local libs=("libavcodec" "libavformat" "libavutil" "libswresample" "libswscale")
   rm -rf "${headers_dst}"
-  cp -R "${headers_src}" "${headers_dst}"
+  mkdir -p "${headers_dst}"
+  local lib
+  for lib in "${libs[@]}"; do
+    if [ ! -d "${headers_src}/${lib}" ]; then
+      echo "ERROR: missing headers for shipped framework ${lib}" >&2
+      exit 1
+    fi
+    cp -R "${headers_src}/${lib}" "${headers_dst}/"
+  done
 
   # Count headers
   local count
@@ -801,7 +827,7 @@ main() {
   echo "================================================================"
   echo "  FFmpeg Build for visionOS"
   echo "================================================================"
-  echo "  FFmpeg:     ${FFMPEG_TAG}"
+  echo "  FFmpeg:     ${FFMPEG_REF}"
   echo "  Target:     visionOS ${VISIONOS_DEPLOYMENT_TARGET} (arm64 device + simulator)"
   echo "  Libraries:  5 XCFrameworks (dynamic, LGPL 2.1+; dav1d static-in-libavcodec)"
   echo "  License:    LGPL 2.1+ (no --enable-gpl)"
@@ -823,9 +849,9 @@ main() {
   fi
 
   echo "Cleaning old builds..."
-  clean || true
+  clean
 
-  echo "Fetching FFmpeg ${FFMPEG_TAG}..."
+  echo "Fetching FFmpeg ${FFMPEG_REF}..."
   fetch_src
 
   echo ""
@@ -836,11 +862,9 @@ main() {
     exit 1
   fi
 
-  local sim_dav1d_ok=0
-  if build_dav1d_for_sdk "xrsimulator" "${DAV1D_PREFIX_XRSIM}"; then
-    sim_dav1d_ok=1
-  else
-    echo "   Simulator dav1d build failed - will build device-only FFmpeg XCFrameworks"
+  if ! build_dav1d_for_sdk "xrsimulator" "${DAV1D_PREFIX_XRSIM}"; then
+    echo "ERROR: simulator dav1d build failed; release artifacts require both slices." >&2
+    exit 1
   fi
 
   echo ""
@@ -852,13 +876,10 @@ main() {
   echo "Device build complete"
 
   echo ""
-  if [ "${sim_dav1d_ok}" -eq 1 ]; then
-    echo "Building for visionOS simulator (arm64)..."
-    if ! build_target "arm64" "xrsimulator" "${BUILD_DIR}/simulator"; then
-      echo "Simulator build failed - continuing with device-only"
-    fi
-  else
-    echo "Skipping visionOS simulator FFmpeg (dav1d for simulator unavailable)"
+  echo "Building for visionOS simulator (arm64)..."
+  if ! build_target "arm64" "xrsimulator" "${BUILD_DIR}/simulator"; then
+    echo "ERROR: simulator FFmpeg build failed; release artifacts require both slices." >&2
+    exit 1
   fi
 
   echo ""
@@ -893,7 +914,7 @@ main() {
     echo "================================================================"
     echo "  BUILD SUCCEEDED"
     echo "================================================================"
-    echo "  FFmpeg:     ${FFMPEG_TAG}  (dav1d ${DAV1D_TAG}, static-linked into libavcodec)"
+    echo "  FFmpeg:     ${FFMPEG_REF}  (dav1d ${DAV1D_TAG}, static-linked into libavcodec)"
     echo "  Video:      H.264, HEVC, VP9, VP8, AV1 (libdav1d), ProRes, MPEG-2/4, Theora"
     echo "  Audio:      AAC, AC3/EAC3, FLAC, TrueHD/MLP, DTS, Opus, Vorbis, WMA, WavPack, MP3/MP2,"
     echo "              Speex, PCM (s16/s24/s32/f32/f64 LE+BE, u8, alaw/mulaw, bluray)"

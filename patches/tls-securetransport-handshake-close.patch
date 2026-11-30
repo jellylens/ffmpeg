@@ -1,0 +1,29 @@
+diff --git a/libavformat/tls_securetransport.c b/libavformat/tls_securetransport.c
+--- a/libavformat/tls_securetransport.c
++++ b/libavformat/tls_securetransport.c
+@@ -47,6 +47,7 @@ typedef struct TLSContext {
+     SSLContextRef ssl_context;
+     CFArrayRef ca_array;
+     int lastErr;
++    int handshake_done;
+ } TLSContext;
+ 
+ static int print_tls_error(URLContext *h, int ret)
+@@ -248,7 +249,11 @@ static int tls_close(URLContext *h)
+ {
+     TLSContext *c = h->priv_data;
+     if (c->ssl_context) {
++        /* Do not send close_notify after an interrupted handshake: SecureTransport
++         * can dereference a null internal state in SSLSendAlert. */
++        if (c->handshake_done)
+         SSLClose(c->ssl_context);
++
+         CFRelease(c->ssl_context);
+     }
+     if (c->ca_array)
+@@ -332,4 +337,5 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+         }
+         if (status == noErr) {
++            c->handshake_done = 1;
+             break;
+         } else if (status != errSSLWouldBlock) {

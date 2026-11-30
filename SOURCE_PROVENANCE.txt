@@ -1,0 +1,9 @@
+FFmpeg version: n9.0.2-982-g836df4e858 (release/9.0 snapshot, no signed release archive)
+FFmpeg commit: 836df4e85894b757debe268f84ffc08c57623a73
+FFmpeg commit URL: https://git.ffmpeg.org/gitweb/ffmpeg.git/commit/836df4e85894b757debe268f84ffc08c57623a73
+FFmpeg git archive tar SHA-256: 63558228d84e0bbaa3e74bd53fb59ceeaecb90c8fe1ea3bb343730e2f2cf1823
+FFmpeg patch directory: scripts/ffmpeg-patches/9.0.2
+Build target: visionOS 26.2, arm64 device and simulator
+Shipped frameworks: libavcodec, libavformat, libavutil, libswresample, libswscale
+FFmpeg license: LGPL-2.1-or-later
+dav1d version: 1.5.4

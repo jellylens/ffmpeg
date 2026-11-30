@@ -1,57 +1,38 @@
-# JellyLens — FFmpeg Source (LGPL v2.1+)
+# FFmpeg Source Code
 
-This repository provides the **complete corresponding source code** for the
-FFmpeg libraries distributed inside the JellyLens visionOS app, as required by
-the GNU Lesser General Public License, version 2.1.
+As required by LGPL v2.1, the complete corresponding source code for FFmpeg n9.0.2-982-g836df4e858 used in JellyLens is available at:
 
-## What ships in the app
+**GitHub Release:**
+https://github.com/jellylens/ffmpeg/releases/tag/v9.0.2-982-g836df4e858
 
-- FFmpeg **n8.1.2** (`libavcodec`, `libavformat`, `libavutil`, `libswresample`,
-  `libswscale`), built as **dynamic** XCFrameworks
-  (`--enable-shared --disable-static`) so the libraries can be replaced by the
-  user (LGPL §6). n8.1.2 (2026-06-17) fixes CVE-2026-8461 and CVE-2026-30999.
-- `libavfilter` is **not** shipped (removed 2026-07 — the app has zero
-  `avfilter_*` call sites).
-- Configured **LGPL-only**: no `--enable-gpl`, no `--enable-nonfree`, no GPL
-  external libraries (no x264/x265). Decoder-only build.
-- One external codec library is statically linked into `libavcodec`:
-  **dav1d 1.5.3** (AV1 decoder, **BSD-2-Clause**,
-  https://code.videolan.org/videolan/dav1d, tag `1.5.3`), enabled via
-  `--enable-libdav1d`. It is permissively licensed (no copyleft); its notice
-  ships in the app's third-party license list. VP8/VP9 use FFmpeg's own
-  built-in native decoders — no external `libvpx`.
+**Provenance:**
+FFmpeg n9.0.2-982-g836df4e858 is the upstream `release/9.0` branch commit `836df4e85894b757debe268f84ffc08c57623a73`
+(https://git.ffmpeg.org/gitweb/ffmpeg.git/commit/836df4e85894b757debe268f84ffc08c57623a73), 982 commits after the signed
+release tag n9.0.2 (`946fcce07b6dcd0331c8cc609192aeff5e1924f8`): the 9.0 security and robustness backports, taken before
+upstream tagged 9.0.3. Upstream publishes no signed archive for a branch commit, so the source is identified by that
+commit id and by the SHA-256 of its `git archive --format=tar --prefix=ffmpeg/` stream,
+`63558228d84e0bbaa3e74bd53fb59ceeaecb90c8fe1ea3bb343730e2f2cf1823`.
 
-## Source
+**Contents:**
+- FFmpeg n9.0.2-982-g836df4e858 source code (the commit above plus a `VERSION` file naming it) with both JellyLens patches from `scripts/ffmpeg-patches/9.0.2/` applied (see `JELLYLENS_MODIFICATIONS.md` and `SOURCE_PROVENANCE.txt`)
+- All build scripts used to compile the libraries
+- Configuration flags and build instructions (the shipped configure line enables the vc1/wmv3 and native av1 decoders and the av1_videotoolbox hwaccel in addition to the earlier set; see `scripts/build_ffmpeg_visionos.sh`)
+- XCFramework creation scripts
 
-The full source is attached to the [**v8.1.2** release](https://github.com/jellylens/ffmpeg/releases/tag/v8.1.2)
-as `JellyLens-FFmpeg-n8.1.2-Source.tar.gz` (FFmpeg n8.1.2, base commit `38b8833`).
+VP8/VP9 are decoded by FFmpeg's own built-in native decoders — JellyLens does **not** link the external libvpx library. The only external codec library linked into FFmpeg is **dav1d 1.5.4** (AV1, BSD 2-Clause), built and statically linked via `--enable-libdav1d`; its source is at https://code.videolan.org/videolan/dav1d (tag 1.5.4) and its notice is in `THIRD_PARTY_LICENSES/dav1d_BSD-2-Clause.txt`.
 
-### JellyLens modifications to upstream
+**Build Instructions:**
+See `BUILD.md` in the release archive for complete build reproduction steps.
 
-Two files are modified relative to upstream n8.1.2. The exact diff is in
-[`jellylens-ffmpeg-8.1.2-modifications.patch`](jellylens-ffmpeg-8.1.2-modifications.patch):
+**LGPL License:**
+FFmpeg and its core libraries (libavcodec, libavformat, libavutil, libswscale, libswresample) are licensed under LGPL v2.1+. See `COPYING.LGPLv2.1` in the source archive.
 
-- `libavcodec/videotoolbox.c` — guard `kCVPixelBufferOpenGLESCompatibilityKey`
-  behind `#if !TARGET_OS_VISION` (visionOS has no OpenGL ES).
-- `libavformat/tls_securetransport.c` — skip `SSLClose` on an aborted handshake
-  (SecureTransport NULL-deref, JellyLens defect #23).
+**Dynamic Linking:**
+JellyLens uses dynamic linking (.dylib) to comply with LGPL Section 6. Users can replace FFmpeg libraries with modified versions using the @rpath mechanism.
 
-The modified files are included in the source tarball above.
+This written offer is valid for at least three (3) years from the date of distribution.
 
-## Building
-
-The exact configure flags and XCFramework packaging are in
-[`build_ffmpeg_visionos.sh`](build_ffmpeg_visionos.sh) — the script used to
-produce the shipped binaries. It shallow-clones FFmpeg `n8.1.2`, applies the two
-modifications above as inline patches, builds static dav1d 1.5.3 per SDK (device
-+ simulator), cross-compiles FFmpeg with LTO / `-O3` / NEON + SecureTransport,
-and wraps the results into framework-form XCFrameworks (App Store ITMS-90426).
-
-## Previous releases
-
-- [`v8.1`](https://github.com/jellylens/ffmpeg/releases/tag/v8.1) — FFmpeg n8.1.1
-  (superseded by n8.1.2 for CVE fixes).
-
-## License
-
-LGPL v2.1+ — see [`COPYING.LGPLv2.1`](COPYING.LGPLv2.1).
+**Date:** 2026-11-27
+**FFmpeg Version:** n9.0.2-982-g836df4e858 (release/9.0 commit 836df4e85894b757debe268f84ffc08c57623a73)
+**Build Configuration:** visionOS 26.2+ (device + simulator)
+**Architecture:** arm64

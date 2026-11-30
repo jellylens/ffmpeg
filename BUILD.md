@@ -60,7 +60,7 @@ The rebuilt xcframeworks go through Git LFS (`git lfs push` after merge). The LG
 ## Rebuild FFmpeg
 
 ```bash
-cd /Users/admin/JellyLens
+cd JellyLens   # your checkout of the JellyLens app sources
 bash scripts/build_ffmpeg_visionos.sh
 ```
 
